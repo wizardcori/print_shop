@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtCore import Qt
 from Common.config import DbConfigManager
+from Common.log import logd, loge
 from Common.settings_registry import register_settings_tab
 from Common import globals as app_globals  # 상단에 추가
 from Common.sortable_table_widget import SortableTableWidget, NaturalSortTableItem
@@ -524,9 +525,7 @@ class InternetRatesTab(AutoGeometryWidget):
                     )
                     conn.commit()
 
-            QMessageBox.information(
-                self, "Success", "All internet rate changes have been saved successfully!"
-            )
+            logd(f"All internet rate changes have been saved successfully!")
             self.load_rates_to_table()
         except ValueError:
             QMessageBox.warning(

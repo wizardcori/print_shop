@@ -25,7 +25,10 @@ class StorageDisplayConfig(FileConfigManager):
     section_order = 20
     schema = {
         "hotspot_image": {"default": "", "type": ConfigType.STRING},
-        # 'fare_image_dir': {"default": os.path.join(PathMgr.DATA_DIR, 'fare'), "type": ConfigType.FULLPATH},
+        "fare_image_dir": {
+            "default": os.path.join(PathMgr.DATA_DIR, "fare"),
+            "type": ConfigType.FULLPATH,
+        },
     }
 
 
@@ -66,11 +69,12 @@ class StorageDisplayTab(AutoGeometryWidget):
         layout.addStretch()
 
     def browse_folder(self):
-        dir_path = QFileDialog.getExistingDirectory(
-            self, "Select Log Directory", self.path_input.text()
-        )
-        if dir_path:
-            self.path_input.setText(dir_path)
+        if hasattr(self, "path_input") and self.path_input is not None:
+            dir_path = QFileDialog.getExistingDirectory(
+                self, "Select Log Directory", self.path_input.text()
+            )
+            if dir_path:
+                self.path_input.setText(dir_path)
 
     def browse_hotspot_image(self):
         image_path, _ = QFileDialog.getOpenFileName(
@@ -94,7 +98,8 @@ class StorageDisplayTab(AutoGeometryWidget):
         self.image_preview.clear()
 
     def save_to_config(self):
-        self.config.set("fare_image_dir", self.path_input.text().strip())
+        if hasattr(self, "path_input") and self.path_input is not None:
+            self.config.set("fare_image_dir", self.path_input.text().strip())
         self.config.set("hotspot_image", self.image_path_input.text().strip())
 
 

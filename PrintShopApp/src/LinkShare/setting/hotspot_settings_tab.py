@@ -65,8 +65,10 @@ class HotspotNetworkConfig(FileConfigManager):
         },
         "internet_nic": {"default": "", "type": ConfigType.STRING},
         "internet_ip": {"default": "", "type": ConfigType.STRING},
+        "internet_mac": {"default": "", "type": ConfigType.STRING},
         "hotspot_nic": {"default": "", "type": ConfigType.STRING},
         "hotspot_ip": {"default": "", "type": ConfigType.STRING},
+        "hotspot_mac": {"default": "", "type": ConfigType.STRING},
         "hotspot_gateway_ip": {"default": DEFAULT_HOTSPOT_GATEWAY, "type": ConfigType.STRING},
         "hotspot_network": {"default": DEFAULT_HOTSPOT_NETWORK, "type": ConfigType.STRING},
         "network_qr_output_dir": {

@@ -12,6 +12,7 @@ from Common.geometry_manager import AutoGeometryDialog
 from Common.settings_registry import iter_settings_tabs
 from setting.general_settings import GeneralConfig  # noqa: F401
 from setting.env_settings import EnvConfig  # 개발 모드 확인용 설정 임포트
+from Social.Sheet.sheet_account_tab import SheetAccountTab
 
 tab_title_style = """
     QTabBar::tab {
@@ -270,6 +271,45 @@ class SettingsDialog(AutoGeometryDialog):
         cls._instance.activateWindow()
         return cls._instance
 
+    def _save_all_tabs(self):
+        if not hasattr(self, "settings_tabs"):
+            return
+
+        from Common.log import logd, loge
+
+        for i in range(self.settings_tabs.count()):
+            tab_title = self.settings_tabs.tabText(i)
+            container = self.settings_tabs.widget(i)
+            tab_widget = container.widget() if hasattr(container, "widget") else container
+            tab_cls_name = type(tab_widget).__name__ if tab_widget else "None"
+            cfg = getattr(tab_widget, "config", None)
+            cfg_section = getattr(cfg, "section", None)
+            cfg_dirty = getattr(cfg, "is_dirty", None)
+
+            if tab_widget and hasattr(tab_widget, "save_to_config"):
+                try:
+                    tab_widget.save_to_config()
+                    logd(
+                        f"Saved settings tab [index={i}, title='{tab_title}',"
+                        f" class={tab_cls_name}, section={cfg_section},"
+                        f" dirty={cfg_dirty}]"
+                    )
+                except Exception as e:
+                    loge(
+                        f"Error saving settings tab [index={i}, title='{tab_title}',"
+                        f" class={tab_cls_name}, section={cfg_section}]: {e}"
+                    )
+            else:
+                logd(
+                    f"Skipped settings tab [index={i}, title='{tab_title}',"
+                    f" class={tab_cls_name}] (no save_to_config)"
+                )
+
+    def hideEvent(self, event):
+        # self._save_all_tabs()
+        super().hideEvent(event)
+
     def closeEvent(self, event):
+        self._save_all_tabs()
         event.ignore()
         self.hide()

@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import atexit
 import ctypes
-import signal
-import sys
 from datetime import datetime
 from pathlib import Path
+import signal
+import sys
 
 from PySide6.QtWidgets import QApplication
 
@@ -24,10 +24,17 @@ from Common.path_mgr import PathMgr
 PathMgr.refresh_paths(app_name=APP_NAME)
 
 # 2
-from Common.config import DbConfigManager, FileConfigManager  # noqa: F401
+from Common.config import ConfigManager, DbConfigManager, FileConfigManager  # noqa: F401
 
 # 3
-from Common.log import FileTagManager, LogManagerRegistry, logd, loge, set_file_tag, setup_global_log  # noqa: F401
+from Common.log import (
+    FileTagManager,
+    LogManagerRegistry,
+    logd,
+    loge,
+    set_file_tag,
+    setup_global_log,
+)  # noqa: F401
 
 setup_global_log()
 set_file_tag("SYSTEM")
@@ -77,7 +84,16 @@ def release_single_instance_mutex() -> None:
             _h_mutex = None
 
 
+def flush_dirty_configs() -> None:
+    try:
+        if hasattr(ConfigManager, "flush_all_dirty"):
+            ConfigManager.flush_all_dirty()
+    except Exception:
+        pass
+
+
 def cleanup_before_exit() -> None:
+    flush_dirty_configs()
     release_single_instance_mutex()
     try:
         LogManagerRegistry.close_all_logs()
@@ -85,6 +101,7 @@ def cleanup_before_exit() -> None:
         pass
 
 
+atexit.register(flush_dirty_configs)
 atexit.register(LogManagerRegistry.close_all_logs)
 
 
@@ -114,6 +131,7 @@ def run_app(app_name: str | None = None, argv: list[str] | None = None) -> int:
         return 0
 
     app = QApplication.instance() or QApplication(argv if argv is not None else sys.argv)
+    app.aboutToQuit.connect(flush_dirty_configs)
     app.aboutToQuit.connect(LogManagerRegistry.close_all_logs)
 
     # PySide6 메인 이벤트 루프(app.quit)를 경유하는 제어 신호 수신기 연결
@@ -140,6 +158,7 @@ def run_app(app_name: str | None = None, argv: list[str] | None = None) -> int:
             exit_code=exec_code,
         )
     finally:
+        flush_dirty_configs()
         ctrl.stop()
         release_single_instance_mutex()
 

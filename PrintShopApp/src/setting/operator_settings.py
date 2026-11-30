@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtCore import Qt
 from Common.config import DbConfigManager
+from Common.log import logd, loge
 from Common.path_mgr import PathMgr
 from Common.geometry_manager import AutoGeometryWidget
 from Common.settings_registry import register_settings_tab
@@ -582,9 +583,7 @@ class OperatorTab(AutoGeometryWidget):
                     )
                     conn.commit()
 
-            QMessageBox.information(
-                self, "Success", "All operator changes have been saved successfully!"
-            )
+            logd(f"All operator changes have been saved successfully!")
             self.load_operators_to_table()
         except ValueError:
             QMessageBox.warning(

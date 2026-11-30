@@ -1,6 +1,7 @@
 """Unified Configuration Management System (INI & DB with Versioning & Kind Support)"""
 
 import ast
+import atexit
 import configparser
 import json
 import os
@@ -10,6 +11,17 @@ import tempfile
 import threading
 from datetime import date, datetime, time
 from typing import Any, Dict, List, Optional, Type
+
+from Common.Crypto.fernet_crypto import (
+    DEFAULT_ENC_PREFIX,
+    decrypt_text,
+    encrypt_text,
+    get_default_fernet,
+    is_encrypted_token,
+    try_decrypt_text,
+)
+
+_CONFIG_FERNET = get_default_fernet()
 
 from Common.globals import CONFIG_ENCODING
 from Common.path_mgr import PathMgr
@@ -94,6 +106,7 @@ class ConfigManager(ThreadSafeSingletonBase, ConfigModelShape):
     _file_encodings: Dict[str, str] = {}
     _offsets_initialized: bool = False
     _instances: Dict[Type, "ConfigManager"] = {}
+    _atexit_registered: bool = False
 
     def __new__(cls, *args, **kwargs):
         if cls not in cls._instances:
@@ -127,14 +140,52 @@ class ConfigManager(ThreadSafeSingletonBase, ConfigModelShape):
 
         cls._offsets_initialized = True
 
+    @classmethod
+    def _register_atexit_once(cls) -> None:
+        if not cls._atexit_registered:
+            atexit.register(cls.flush_all_dirty)
+            cls._atexit_registered = True
+
     def __init__(self):
         if getattr(self, "_initialized", False):
             return
 
         self._ensure_offsets()
+        self._dirty: bool = False
         self.config = self._create_parser()
         self._load_and_inject()
         self._initialized = True
+        ConfigManager._register_atexit_once()
+
+    @property
+    def is_dirty(self) -> bool:
+        return bool(getattr(self, "_dirty", False))
+
+    def mark_dirty(self) -> None:
+        self._dirty = True
+
+    def flush_if_dirty(self) -> bool:
+        if not getattr(self, "_initialized", False):
+            return False
+        if not self.is_dirty:
+            return False
+        self.save()
+        return not self.is_dirty
+
+    @classmethod
+    def flush_all_dirty(cls) -> int:
+        flushed_count = 0
+        for instance in list(cls._instances.values()):
+            try:
+                if instance.flush_if_dirty():
+                    flushed_count += 1
+            except Exception as e:
+                print(f"[Config Flush Warning] {instance.__class__.__name__} 저장 실패: {e}")
+        return flushed_count
+
+    def _is_encrypted(self, key: str) -> bool:
+        meta = self.schema.get(key, {})
+        return bool(meta.get("encrypted"))
 
     @property
     def current_encoding(self) -> str:
@@ -146,7 +197,7 @@ class ConfigManager(ThreadSafeSingletonBase, ConfigModelShape):
         return parser
 
     def _load_and_inject(self):
-        """기본 파일(INI) 로드 및 누락된 스키마 항목 주입 로직"""
+        """기본 파일(INI) 로드 및 누락된 스키마 항목 주입 / 평문 암호화 마이그레이션"""
         target_dir = self.resolved_dir
         filepath = self.filepath
 
@@ -162,30 +213,64 @@ class ConfigManager(ThreadSafeSingletonBase, ConfigModelShape):
             injected = True
 
         for key, meta in self.schema.items():
+            is_enc = self._is_encrypted(key)
+
             if not self.config.has_option(self.section, key):
                 default_val = meta.get("default", "")
                 if isinstance(default_val, (date, datetime, time)):
-                    default_val = default_val.isoformat()
+                    default_str = default_val.isoformat()
                 elif isinstance(default_val, (list, tuple)):
-                    default_val = json.dumps(list(default_val), ensure_ascii=False)
+                    default_str = json.dumps(list(default_val), ensure_ascii=False)
                 elif isinstance(default_val, dict):
-                    default_val = json.dumps(dict(default_val), ensure_ascii=False)
-                self.config.set(self.section, key, str(default_val))
+                    default_str = json.dumps(dict(default_val), ensure_ascii=False)
+                else:
+                    default_str = "" if default_val is None else str(default_val)
+
+                stored_default = (
+                    encrypt_text(default_str, fernet=_CONFIG_FERNET, prefix=DEFAULT_ENC_PREFIX)
+                    if (is_enc and default_str != "")
+                    else default_str
+                )
+                self.config.set(self.section, key, stored_default)
                 injected = True
+
+            elif is_enc:
+                existing_val = self.config.get(self.section, key)
+                if existing_val == "":
+                    continue
+
+                if is_encrypted_token(existing_val, prefix=DEFAULT_ENC_PREFIX):
+                    ok, _ = try_decrypt_text(
+                        existing_val, fernet=_CONFIG_FERNET, prefix=DEFAULT_ENC_PREFIX
+                    )
+                    if not ok:
+                        print(
+                            f"[Config Decrypt Warning] '{self.section}.{key}' 복호화 실패 "
+                            f"(손상 또는 키/솔트 불일치). 평문 마이그레이션에서 제외합니다."
+                        )
+                else:
+                    # 암호화 접두사가 없는 기존 평문 값만 암호화로 마이그레이션
+                    encrypted_val = encrypt_text(
+                        existing_val, fernet=_CONFIG_FERNET, prefix=DEFAULT_ENC_PREFIX
+                    )
+                    self.config.set(self.section, key, encrypted_val)
+                    injected = True
 
         if injected:
             self.save()
 
-    def set(self, key: str, value: Any):
-        """설정값 검증 및 설정"""
+    def set(self, key: str, value: Any) -> bool:
+        """설정값 검증 및 변경 시 메모리 갱신(auto_save=False면 _dirty만 세팅)"""
         if key not in self.schema:
             raise KeyError(f"Allowed configuration key not found: '{key}'")
 
+        old_value = self.get(key)
         meta = self.schema[key]
         expected_type = meta.get("type", ConfigType.STRING)
         min_val = meta.get("min")
         max_val = meta.get("max")
         validator_func = meta.get("validator")
+        is_enc = self._is_encrypted(key)
 
         try:
             if expected_type == ConfigType.BOOLEAN:
@@ -244,7 +329,7 @@ class ConfigManager(ThreadSafeSingletonBase, ConfigModelShape):
                     value = datetime.fromisoformat(value)
                 stored_value = value.isoformat()
             else:
-                value = str(value)
+                value = "" if value is None else str(value)
                 stored_value = value
         except (ValueError, TypeError):
             raise TypeError(
@@ -268,12 +353,25 @@ class ConfigManager(ThreadSafeSingletonBase, ConfigModelShape):
                 if not func(value):
                     raise ValueError(f"[Validation Failed] The value for key '{key}' is invalid.")
 
+        if old_value == value:
+            return False
+
+        if is_enc:
+            stored_value = encrypt_text(stored_value, fernet=_CONFIG_FERNET)
+
         self.config.set(self.section, key, stored_value)
+        self._dirty = True
 
         if self.auto_save:
-            self.save()
+            try:
+                self.save()
+            except Exception:
+                self._dirty = True
+                raise
 
-    def get(self, key: str) -> Any:
+        return True
+
+    def get(self, key: str, default: Any = None) -> Any:
         """설정값 조회"""
         if key not in self.schema:
             raise KeyError(f"Non-existent configuration key: {key}")
@@ -284,13 +382,18 @@ class ConfigManager(ThreadSafeSingletonBase, ConfigModelShape):
         try:
             raw_val = self.config.get(self.section, key)
         except (configparser.NoSectionError, configparser.NoOptionError):
+            if default is not None:
+                return default
             default_val = meta.get("default", [])
             if isinstance(default_val, (tuple, list)):
                 return list(default_val)
             return default_val
 
+        if self._is_encrypted(key) and isinstance(raw_val, str):
+            raw_val = decrypt_text(raw_val, fernet=_CONFIG_FERNET, allow_plain_fallback=True)
+
         if expected_type == ConfigType.BOOLEAN:
-            return raw_val.lower() in ["true", "1", "yes", "on"]
+            return str(raw_val).lower() in ["true", "1", "yes", "on"]
         elif expected_type == ConfigType.INTEGER:
             return int(raw_val)
         elif expected_type == ConfigType.FLOAT:
@@ -340,7 +443,7 @@ class ConfigManager(ThreadSafeSingletonBase, ConfigModelShape):
 
     def _build_section_parser(self) -> configparser.ConfigParser:
         section_parser = configparser.ConfigParser()
-        section_parser.optionxform = str  # 대소문자 키 보존이 필요할 때 유용
+        section_parser.optionxform = str
         if self.config.has_section(self.section):
             section_parser.add_section(self.section)
             for opt, val in self.config.items(self.section):
@@ -368,7 +471,6 @@ class ConfigManager(ThreadSafeSingletonBase, ConfigModelShape):
             if os.path.exists(filepath):
                 merged.read(filepath, encoding=encoding)
 
-            # 현재 인스턴스의 섹션을 디스크 병합 파서에 반영
             if merged.has_section(self.section):
                 merged.remove_section(self.section)
 
@@ -380,8 +482,8 @@ class ConfigManager(ThreadSafeSingletonBase, ConfigModelShape):
             with open(filepath, "w", encoding=encoding) as f:
                 merged.write(f)
 
-            # 메모리상의 self.config도 최신 디스크 상태와 동기화
             self.config = merged
+            self._dirty = False
 
 
 # ==========================================
@@ -443,14 +545,12 @@ class DbConfigManager:
         return sqlite3.connect(self.db_path)
 
     def _get_table_columns(self) -> List[str]:
-        """현재 테이블의 실제 컬럼 목록을 조회합니다."""
         with self._get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute(f"PRAGMA table_info({self.table_name})")
             return [row[1] for row in cursor.fetchall()]
 
     def _ensure_table_exists(self):
-        """테이블 생성 및 자동 스키마 마이그레이션 수행 후 초기 데이터(Seed) 적재"""
         db_dir = os.path.dirname(self.db_path)
         if db_dir and not os.path.exists(db_dir):
             os.makedirs(db_dir, exist_ok=True)
@@ -461,8 +561,7 @@ class DbConfigManager:
             if self.create_table_sql:
                 cursor.execute(self.create_table_sql)
             else:
-                cursor.execute(
-                    f"""
+                cursor.execute(f"""
                     CREATE TABLE IF NOT EXISTS {self.table_name} (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
                         kind TEXT NOT NULL,
@@ -473,15 +572,13 @@ class DbConfigManager:
                         start_date TEXT NOT NULL,
                         end_date TEXT
                     )
-                """
-                )
+                """)
             conn.commit()
 
             self._migrate_table_columns(cursor, conn)
             self._seed_initial_records(cursor, conn)
 
     def _parse_columns_from_sql(self) -> Dict[str, str]:
-        """자식 클래스의 create_table_sql에서 컬럼명과 정의를 파싱합니다."""
         if not self.create_table_sql:
             return {
                 "kind": "TEXT NOT NULL DEFAULT 'default'",
@@ -521,7 +618,6 @@ class DbConfigManager:
         return columns_def
 
     def _migrate_table_columns(self, cursor, conn):
-        """자식 클래스의 create_table_sql을 참조하여 컬럼 변경, 추가, 순서 정렬 수행"""
         cursor.execute(f"PRAGMA table_info({self.table_name})")
         columns_info = cursor.fetchall()
         existing_columns = {row[1] for row in columns_info}
@@ -534,9 +630,7 @@ class DbConfigManager:
         for col_name, col_def in target_columns_def.items():
             if col_name not in existing_columns:
                 try:
-                    cursor.execute(
-                        f"ALTER TABLE {self.table_name} ADD COLUMN {col_name} {col_def}"
-                    )
+                    cursor.execute(f"ALTER TABLE {self.table_name} ADD COLUMN {col_name} {col_def}")
                     conn.commit()
                     existing_columns.add(col_name)
                 except sqlite3.OperationalError as e:
@@ -556,7 +650,9 @@ class DbConfigManager:
         target_columns: List[str],
     ):
         temp_table = f"{self.table_name}_temp"
-        cols_def_sql = ", ".join([f"{col} {col_def}" for col, col_def in target_columns_def.items()])
+        cols_def_sql = ", ".join(
+            [f"{col} {col_def}" for col, col_def in target_columns_def.items()]
+        )
 
         try:
             cursor.execute(f"DROP TABLE IF EXISTS {temp_table}")
@@ -570,12 +666,10 @@ class DbConfigManager:
 
             if common_cols:
                 common_cols_str = ", ".join(common_cols)
-                cursor.execute(
-                    f"""
+                cursor.execute(f"""
                     INSERT INTO {temp_table} ({common_cols_str})
                     SELECT {common_cols_str} FROM {self.table_name}
-                """
-                )
+                """)
 
             cursor.execute(f"DROP TABLE {self.table_name}")
             cursor.execute(f"ALTER TABLE {temp_table} RENAME TO {self.table_name}")
@@ -585,7 +679,6 @@ class DbConfigManager:
             print(f"[DB Migration Error] Table rebuild failed: {e}")
 
     def _seed_initial_records(self, cursor, conn):
-        """자식 스키마 컬럼에 맞춘 동적 시드 데이터 주입"""
         if not self.initial_records:
             return
 
@@ -620,7 +713,6 @@ class DbConfigManager:
     def get_items(
         self, kind: Optional[str] = None, active_only: bool = True
     ) -> List[Dict[str, Any]]:
-        """테이블 구조에 구애받지 않고 모든 컬럼을 딕셔너리로 동적 조회합니다."""
         target_kind = kind or self.config_kind
         table_cols = self._get_table_columns()
 
@@ -656,7 +748,6 @@ class DbConfigManager:
         operator: str = "admin",
         kind: Optional[str] = None,
     ):
-        """범용 품목/엔티티 추가 및 수정 (SCD Type 2 지원)"""
         target_kind = kind or self.config_kind
         now = datetime.now().isoformat()
         table_cols = self._get_table_columns()
@@ -718,7 +809,6 @@ class DbConfigManager:
     def deactivate_record(
         self, key_value: Any, operator: str = "admin", kind: Optional[str] = None
     ):
-        """특정 레코드를 비활성화(Soft Delete)합니다."""
         target_kind = kind or self.config_kind
         now = datetime.now().isoformat()
         table_cols = self._get_table_columns()
