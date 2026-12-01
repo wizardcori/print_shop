@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-import ast
 import inspect
 import logging
 import logging.handlers
 import os
 import queue
+import threading
 import time
 import warnings
 import weakref
@@ -14,23 +14,15 @@ from datetime import datetime
 from typing import Any
 
 import colorlog
-from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtCore import QObject, Signal
 from PySide6.QtGui import QColor, QFont, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
-    QCheckBox,
-    QComboBox,
-    QGroupBox,
-    QHBoxLayout,
-    QLabel,
     QPlainTextEdit,
-    QSpinBox,
     QTextEdit,
-    QVBoxLayout,
     QWidget,
 )
 
-# from Common.log_config import LogConfig, log_config_instance
 from Common.path_mgr import PathMgr
 
 try:
@@ -84,9 +76,6 @@ def parse_color_spec(color_spec: str) -> tuple[str | None, bool]:
     return hex_color, is_bold
 
 
-from PySide6.QtGui import QColor, QFont, QTextCharFormat
-
-
 def _build_format_from_color_spec(color_spec: str) -> QTextCharFormat:
     fmt = QTextCharFormat()
     hex_color, is_bold = parse_color_spec(color_spec)
@@ -96,37 +85,6 @@ def _build_format_from_color_spec(color_spec: str) -> QTextCharFormat:
     if is_bold:
         fmt.setFontWeight(QFont.Weight.Bold)
     return fmt
-
-
-# _COLOR_NAME_TO_QCOLOR: dict[str, QColor] = {
-#     "black": QColor("#343a40"),
-#     "red": QColor("#ff6b6b"),
-#     "green": QColor("#51cf66"),
-#     "yellow": QColor("#fcc419"),
-#     "blue": QColor("#4dabf7"),
-#     "purple": QColor("#cc5de8"),
-#     "magenta": QColor("#cc5de8"),
-#     "cyan": QColor("#3bc9db"),
-#     "white": QColor("#f8f9fa"),
-#     "light_gray": QColor("#adb5bd"),
-#     "dark_gray": QColor("#868e96"),
-# }
-
-# def _build_format_from_color_spec(color_spec: str) -> QTextCharFormat:
-#     fmt = QTextCharFormat()
-#     raw = (color_spec or "").strip().lower()
-#     is_bold = False
-
-#     if raw.startswith("bold_"):
-#         is_bold = True
-#         raw = raw[len("bold_") :]
-
-#     qcolor = _COLOR_NAME_TO_QCOLOR.get(raw)
-#     if qcolor is not None:
-#         fmt.setForeground(qcolor)
-#     if is_bold:
-#         fmt.setFontWeight(QFont.Weight.Bold)
-#     return fmt
 
 
 # ==============================================================================
@@ -150,6 +108,7 @@ class LogTag:
 class FileTagManager:
     """파일(모듈)별 기본 로그 태그 및 레벨/모듈 활성화 맵을 소유하는 관리 클래스."""
 
+    _lock = threading.RLock()
     _file_default_tags: dict[str, list[str]] = {}
 
     _level_enabled: dict[str, bool] = {
@@ -171,21 +130,25 @@ class FileTagManager:
 
     @classmethod
     def get_level_enabled(cls) -> dict[str, bool]:
-        return cls._level_enabled
+        with cls._lock:
+            return dict(cls._level_enabled)
 
     @classmethod
     def get_module_enabled(cls) -> dict[str, bool]:
-        return cls._module_enabled
+        with cls._lock:
+            return dict(cls._module_enabled)
 
     @classmethod
     def set_level_enabled(cls, level_cfg: dict[str, bool]) -> None:
         if isinstance(level_cfg, dict):
-            cls._level_enabled.update(level_cfg)
+            with cls._lock:
+                cls._level_enabled.update(level_cfg)
 
     @classmethod
     def set_module_enabled(cls, module_cfg: dict[str, bool]) -> None:
         if isinstance(module_cfg, dict):
-            cls._module_enabled.update(module_cfg)
+            with cls._lock:
+                cls._module_enabled.update(module_cfg)
 
     @classmethod
     def _normalize_path(cls, path: str) -> str:
@@ -201,10 +164,11 @@ class FileTagManager:
             filename = cls._normalize_path(caller.f_code.co_filename)
             upper_tags = [str(t).upper() for t in tags if str(t).strip()]
 
-            cls._file_default_tags[filename] = upper_tags
-            for tag in upper_tags:
-                if tag not in cls._module_enabled:
-                    cls._module_enabled[tag] = True
+            with cls._lock:
+                cls._file_default_tags[filename] = upper_tags
+                for tag in upper_tags:
+                    if tag not in cls._module_enabled:
+                        cls._module_enabled[tag] = True
         finally:
             del frame
             del caller
@@ -215,12 +179,13 @@ class FileTagManager:
         cur = frame.f_back if frame is not None else None
         try:
             depth = 0
-            while cur is not None and depth < 8:
-                filename = cls._normalize_path(cur.f_code.co_filename)
-                if filename in cls._file_default_tags:
-                    return cls._file_default_tags[filename]
-                cur = cur.f_back
-                depth += 1
+            with cls._lock:
+                while cur is not None and depth < 16:
+                    filename = cls._normalize_path(cur.f_code.co_filename)
+                    if filename in cls._file_default_tags:
+                        return list(cls._file_default_tags[filename])
+                    cur = cur.f_back
+                    depth += 1
         finally:
             del frame
             del cur
@@ -350,8 +315,9 @@ class PeriodicFlushFileHandler(logging.FileHandler):
 
     def force_flush(self) -> None:
         try:
-            self.flush()
-            self.last_flush_time = time.time()
+            if self.stream and not self.stream.closed:
+                self.flush()
+                self.last_flush_time = time.time()
         except Exception:
             pass
 
@@ -449,6 +415,8 @@ class WindowLogHandlerBase(CustomLogFormatter, logging.Handler):
         level: int | str = logging.DEBUG,
         datefmt: str = DEFAULT_DATE_FORMAT,
         require_top_level: bool = False,
+        *,
+        _init_text_relay: bool = True,
     ) -> None:
         valid_window = _validate_window_object(owner_window, require_top_level=require_top_level)
         valid_widget = _validate_log_widget(log_widget)
@@ -465,11 +433,14 @@ class WindowLogHandlerBase(CustomLogFormatter, logging.Handler):
         self._widget_ref: weakref.ref[Any] = weakref.ref(valid_widget)
         self._targets: list[logging.Logger] = []
         self._detached = False
+        self._line_ready_connected = False
+        self._relay: _LogTextRelay | None = None
 
-        relay_parent = QApplication.instance()
-        self._relay = _LogTextRelay(relay_parent)
-        self._relay.line_ready.connect(self._append_to_widget)
-        self._line_ready_connected = True
+        if _init_text_relay:
+            relay_parent = QApplication.instance()
+            self._relay = _LogTextRelay(relay_parent)
+            self._relay.line_ready.connect(self._append_to_widget)
+            self._line_ready_connected = True
 
         WindowLogHandlerBase._register_instance(self)
 
@@ -620,7 +591,8 @@ class WindowLogHandlerBase(CustomLogFormatter, logging.Handler):
             return
         try:
             msg = self.format(record)
-            self._relay.line_ready.emit(msg)
+            if self._relay is not None:
+                self._relay.line_ready.emit(msg)
         except RuntimeError:
             self.detach()
         except Exception:
@@ -655,19 +627,11 @@ class WindowLogColorHandlerBase(WindowLogHandlerBase):
             level=level,
             datefmt=datefmt,
             require_top_level=require_top_level,
+            _init_text_relay=False,
         )
         self._log_colors: dict[str, str] = self._merge_log_colors(log_colors)
         fmt = _resolve_safe_format_string()
         logging.Formatter.__init__(self, fmt, datefmt=datefmt)
-
-        if getattr(self, "_line_ready_connected", False):
-            self._line_ready_connected = False
-            relay = getattr(self, "_relay", None)
-            self._disconnect_signal_safely(
-                getattr(relay, "line_ready", None),
-                self._append_to_widget,
-                relay,
-            )
 
         relay_parent = QApplication.instance()
         self._color_relay = _ColorLogTextRelay(relay_parent)
@@ -778,45 +742,69 @@ class WindowLogColorHandlerBase(WindowLogHandlerBase):
 class LogManagerRegistry:
     """등록된 모든 로거 매니저 인스턴스를 중앙에서 관리하는 레지스트리 클래스."""
 
+    _lock = threading.RLock()
     _instances: list[LoggerManager] = []
 
     @classmethod
     def register(cls, logger_manager: LoggerManager) -> None:
-        if logger_manager not in cls._instances:
-            cls._instances.append(logger_manager)
+        with cls._lock:
+            if logger_manager not in cls._instances:
+                cls._instances.append(logger_manager)
 
     @classmethod
     def unregister(cls, logger_manager: LoggerManager) -> None:
-        if logger_manager in cls._instances:
-            cls._instances.remove(logger_manager)
+        with cls._lock:
+            if logger_manager in cls._instances:
+                cls._instances.remove(logger_manager)
 
     @classmethod
     def close_all_logs(cls) -> None:
-        for manager in list(cls._instances):
+        with cls._lock:
+            managers = list(cls._instances)
+
+        for manager in managers:
+            try:
+                manager.flush()
+            except Exception:
+                pass
+
+        flush_signal_logs()
+
+        for manager in managers:
             try:
                 manager.close_logs()
             except Exception as e:
                 print(f"로그 매니저 닫기 실패: {e}")
 
         LoggerManager.stop_all()
-        if LoggerManager._global_listener:
-            try:
-                LoggerManager._global_listener.stop()
-            except Exception:
-                pass
-            LoggerManager._global_listener = None
-            LoggerManager._global_initialized = False
+        with LoggerManager._lock:
+            if LoggerManager._global_listener:
+                try:
+                    LoggerManager._global_listener.stop()
+                except Exception:
+                    pass
+                LoggerManager._global_listener = None
+                LoggerManager._global_initialized = False
 
-        for handler in LoggerManager._all_file_handlers:
+            file_handlers = list(LoggerManager._all_file_handlers)
+            LoggerManager._all_file_handlers.clear()
+
+        for handler in file_handlers:
             try:
+                if hasattr(handler, "force_flush"):
+                    handler.force_flush()
+                elif hasattr(handler, "flush"):
+                    handler.flush()
                 handler.close()
             except Exception:
                 pass
-        LoggerManager._all_file_handlers.clear()
 
     @classmethod
     def reopen_all_logs(cls) -> None:
-        for manager in list(cls._instances):
+        with cls._lock:
+            managers = list(cls._instances)
+
+        for manager in managers:
             try:
                 manager.reopen_logs()
             except Exception as e:
@@ -824,6 +812,7 @@ class LogManagerRegistry:
 
 
 class LoggerManager:
+    _lock = threading.RLock()
     _global_queue: queue.Queue[Any] = queue.Queue(-1)
     _global_listener: logging.handlers.QueueListener | None = None
     _global_initialized: bool = False
@@ -852,7 +841,7 @@ class LoggerManager:
         default_fmt = log_config_instance.build_format_string()
         self.default_individual_format = individual_format or default_fmt
         self.default_global_format = global_format or default_fmt
-        self.enable_color_file = log_config_instance.get("enable_color_file")
+        self.enable_color_file = bool(log_config_instance.get("enable_color_file"))
 
         self._initialize_global_system()
 
@@ -877,78 +866,83 @@ class LoggerManager:
 
     @classmethod
     def _initialize_global_system(cls, force: bool = False) -> None:
-        if cls._global_initialized and not force:
-            return
+        with cls._lock:
+            if cls._global_initialized and not force:
+                return
 
-        from Common.log_config import log_config_instance
+            from Common.log_config import log_config_instance
 
-        initial_global_fmt = log_config_instance.build_format_string()
-        enable_global = log_config_instance.get("enable_global_log")
-        enable_global_color = log_config_instance.get("enable_global_color_file")
+            initial_global_fmt = log_config_instance.build_format_string()
+            enable_global = bool(log_config_instance.get("enable_global_log"))
+            enable_global_color = bool(log_config_instance.get("enable_global_color_file"))
 
-        if cls._global_normal_handler:
-            try:
-                cls._global_normal_handler.close()
-            except Exception:
-                pass
-        if cls._global_color_handler:
-            try:
-                cls._global_color_handler.close()
-            except Exception:
-                pass
-        cls._all_file_handlers.clear()
+            if cls._global_normal_handler:
+                try:
+                    cls._global_normal_handler.close()
+                except Exception:
+                    pass
+                cls._global_normal_handler = None
+            if cls._global_color_handler:
+                try:
+                    cls._global_color_handler.close()
+                except Exception:
+                    pass
+                cls._global_color_handler = None
+            cls._all_file_handlers.clear()
 
-        all_target_handlers: list[logging.Handler] = []
-        default_log_all_file_path = os.path.join(PathMgr.LOG_DIR, DEFAULT_LOG_ALL_FILE)
+            all_target_handlers: list[logging.Handler] = []
+            default_log_all_file_path = os.path.join(PathMgr.LOG_DIR, DEFAULT_LOG_ALL_FILE)
 
-        dir_name = os.path.dirname(default_log_all_file_path)
-        if dir_name:
-            os.makedirs(dir_name, exist_ok=True)
+            dir_name = os.path.dirname(default_log_all_file_path)
+            if dir_name:
+                os.makedirs(dir_name, exist_ok=True)
 
-        all_normal_path = cls._get_dated_file_path(default_log_all_file_path, is_color=False)
-        cls._global_normal_handler = PeriodicFlushFileHandler(
-            all_normal_path, encoding="utf-8", flush_interval=5.0
-        )
-        cls._global_normal_handler.setLevel(logging.DEBUG)
-        cls._global_normal_handler.setFormatter(
-            CustomLogFormatter(initial_global_fmt, datefmt=DEFAULT_DATE_FORMAT)
-        )
-        if enable_global:
-            all_target_handlers.append(cls._global_normal_handler)
-        cls._all_file_handlers.append(cls._global_normal_handler)
-
-        all_color_path = cls._get_dated_file_path(default_log_all_file_path, is_color=True)
-        cls._global_color_handler = PeriodicFlushFileHandler(
-            all_color_path, encoding="utf-8", flush_interval=5.0
-        )
-        cls._global_color_handler.setLevel(logging.DEBUG)
-        cls._global_color_handler.setFormatter(
-            CustomColoredFormatter(
-                "%(log_color)s" + initial_global_fmt + "%(reset)s",
-                datefmt=DEFAULT_DATE_FORMAT,
-                log_colors=DEFAULT_LOG_COLORS,
+            all_normal_path = cls._get_dated_file_path(default_log_all_file_path, is_color=False)
+            cls._global_normal_handler = PeriodicFlushFileHandler(
+                all_normal_path, encoding="utf-8", flush_interval=5.0
             )
-        )
-        if enable_global and enable_global_color:
-            all_target_handlers.append(cls._global_color_handler)
-        cls._all_file_handlers.append(cls._global_color_handler)
+            cls._global_normal_handler.setLevel(logging.DEBUG)
+            cls._global_normal_handler.setFormatter(
+                CustomLogFormatter(initial_global_fmt, datefmt=DEFAULT_DATE_FORMAT)
+            )
+            cls._all_file_handlers.append(cls._global_normal_handler)
+            if enable_global:
+                all_target_handlers.append(cls._global_normal_handler)
 
-        if cls._global_listener:
-            try:
-                cls._global_listener.stop()
-            except Exception:
-                pass
+            if enable_global_color:
+                all_color_path = cls._get_dated_file_path(default_log_all_file_path, is_color=True)
+                cls._global_color_handler = PeriodicFlushFileHandler(
+                    all_color_path, encoding="utf-8", flush_interval=5.0
+                )
+                cls._global_color_handler.setLevel(logging.DEBUG)
+                cls._global_color_handler.setFormatter(
+                    CustomColoredFormatter(
+                        "%(log_color)s" + initial_global_fmt + "%(reset)s",
+                        datefmt=DEFAULT_DATE_FORMAT,
+                        log_colors=DEFAULT_LOG_COLORS,
+                    )
+                )
+                cls._all_file_handlers.append(cls._global_color_handler)
+                if enable_global:
+                    all_target_handlers.append(cls._global_color_handler)
 
-        cls._global_listener = logging.handlers.QueueListener(
-            cls._global_queue, *all_target_handlers, respect_handler_level=True
-        )
-        cls._global_listener.start()
-        cls._global_initialized = True
+            if cls._global_listener:
+                try:
+                    cls._global_listener.stop()
+                except Exception:
+                    pass
+
+            cls._global_listener = logging.handlers.QueueListener(
+                cls._global_queue, *all_target_handlers, respect_handler_level=True
+            )
+            cls._global_listener.start()
+            cls._global_initialized = True
 
     def _build_local_handlers(self) -> list[logging.Handler]:
         target_handlers: list[logging.Handler] = []
         self.file_handlers.clear()
         self.console_handlers.clear()
+        self.file_handler_color = None
 
         console_handler = colorlog.StreamHandler()
         console_handler.setLevel(logging.DEBUG)
@@ -978,21 +972,21 @@ class LoggerManager:
         target_handlers.append(file_handler_normal)
         self.file_handlers.append(file_handler_normal)
 
-        color_log_path = self._get_dated_file_path(actual_base_log_file, is_color=True)
-        self.file_handler_color = PeriodicFlushFileHandler(
-            color_log_path, encoding="utf-8", flush_interval=self.flush_interval
-        )
-        self.file_handler_color.setLevel(logging.DEBUG)
-        self.file_handler_color.setFormatter(
-            CustomColoredFormatter(
-                "%(log_color)s" + self.default_individual_format + "%(reset)s",
-                datefmt=DEFAULT_DATE_FORMAT,
-                log_colors=DEFAULT_LOG_COLORS,
-            )
-        )
         if self.enable_color_file:
+            color_log_path = self._get_dated_file_path(actual_base_log_file, is_color=True)
+            self.file_handler_color = PeriodicFlushFileHandler(
+                color_log_path, encoding="utf-8", flush_interval=self.flush_interval
+            )
+            self.file_handler_color.setLevel(logging.DEBUG)
+            self.file_handler_color.setFormatter(
+                CustomColoredFormatter(
+                    "%(log_color)s" + self.default_individual_format + "%(reset)s",
+                    datefmt=DEFAULT_DATE_FORMAT,
+                    log_colors=DEFAULT_LOG_COLORS,
+                )
+            )
             target_handlers.append(self.file_handler_color)
-        self.file_handlers.append(self.file_handler_color)
+            self.file_handlers.append(self.file_handler_color)
 
         return target_handlers
 
@@ -1017,8 +1011,12 @@ class LoggerManager:
         return logger
 
     def close_logs(self) -> None:
+        self.flush()
         if self.listener:
-            self.listener.stop()
+            try:
+                self.listener.stop()
+            except Exception:
+                pass
             self.listener = None
 
         for handler in self.file_handlers:
@@ -1073,11 +1071,14 @@ class LoggerManager:
 
     def update_settings(self, new_format_str: str, enable_color_file: bool) -> None:
         self.set_individual_format(new_format_str)
-        self.enable_color_file = enable_color_file
+        self.enable_color_file = bool(enable_color_file)
 
-        if self.listener and self.file_handler_color:
+        if self.listener:
             target_handlers = [h for h in self.listener.handlers if h != self.file_handler_color]
-            if self.enable_color_file:
+            if self.enable_color_file and self.file_handler_color is None:
+                self._build_local_handlers()
+                target_handlers = list(self.file_handlers) + list(self.console_handlers)
+            elif self.enable_color_file and self.file_handler_color is not None:
                 target_handlers.append(self.file_handler_color)
 
             self.listener.stop()
@@ -1088,7 +1089,9 @@ class LoggerManager:
 
     @classmethod
     def set_global_format(cls, new_format_str: str) -> None:
-        for handler in cls._all_file_handlers:
+        with cls._lock:
+            handlers = list(cls._all_file_handlers)
+        for handler in handlers:
             if isinstance(handler.formatter, colorlog.ColoredFormatter):
                 handler.setFormatter(
                     CustomColoredFormatter(
@@ -1107,46 +1110,72 @@ class LoggerManager:
         cls, new_format_str: str, enable_global_log: bool, enable_global_color: bool
     ) -> None:
         cls.set_global_format(new_format_str)
-        if cls._global_listener:
-            target_handlers: list[logging.Handler] = []
-            if enable_global_log:
-                if cls._global_normal_handler:
-                    target_handlers.append(cls._global_normal_handler)
-                if enable_global_color and cls._global_color_handler:
-                    target_handlers.append(cls._global_color_handler)
+        with cls._lock:
+            if cls._global_listener:
+                target_handlers: list[logging.Handler] = []
+                if enable_global_log:
+                    if cls._global_normal_handler:
+                        target_handlers.append(cls._global_normal_handler)
+                    if enable_global_color and cls._global_color_handler:
+                        target_handlers.append(cls._global_color_handler)
 
-            cls._global_listener.stop()
-            cls._global_listener = logging.handlers.QueueListener(
-                cls._global_queue, *target_handlers, respect_handler_level=True
-            )
-            cls._global_listener.start()
+                cls._global_listener.stop()
+                cls._global_listener = logging.handlers.QueueListener(
+                    cls._global_queue, *target_handlers, respect_handler_level=True
+                )
+                cls._global_listener.start()
+
+    def _flush_queue_and_handlers(
+        self,
+        q: queue.Queue[Any],
+        handlers: Iterable[logging.Handler],
+        timeout: float = 0.5,
+    ) -> None:
+        deadline = time.monotonic() + timeout
+        while not q.empty() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        time.sleep(0.03)
+
+        for handler in handlers:
+            try:
+                if hasattr(handler, "force_flush"):
+                    handler.force_flush()
+                elif hasattr(handler, "flush"):
+                    handler.flush()
+            except Exception:
+                pass
 
     def flush(self) -> None:
-        while not self.log_queue.empty():
-            time.sleep(0.01)
-        for handler in self.file_handlers:
-            if hasattr(handler, "force_flush"):
-                handler.force_flush()
-            else:
-                handler.flush()
-
-        while not self._global_queue.empty():
-            time.sleep(0.01)
-        for handler in self._all_file_handlers:
-            if hasattr(handler, "force_flush"):
-                handler.force_flush()
-            else:
-                handler.flush()
+        self._flush_queue_and_handlers(
+            self.log_queue,
+            (*self.file_handlers, *self.console_handlers),
+            timeout=0.5,
+        )
+        with self._lock:
+            global_handlers = list(self._all_file_handlers)
+        self._flush_queue_and_handlers(
+            self._global_queue,
+            global_handlers,
+            timeout=0.5,
+        )
 
     @classmethod
     def stop_all(cls) -> None:
-        if cls._global_listener:
-            cls._global_listener.stop()
+        with cls._lock:
+            if cls._global_listener:
+                try:
+                    cls._global_listener.stop()
+                except Exception:
+                    pass
 
     def stop(self) -> None:
         self.flush()
         if self.listener:
-            self.listener.stop()
+            try:
+                self.listener.stop()
+            except Exception:
+                pass
+            self.listener = None
         LogManagerRegistry.unregister(self)
 
     @classmethod
@@ -1155,12 +1184,14 @@ class LoggerManager:
 
         new_fmt = log_config_instance.build_format_string()
 
-        if cls._global_normal_handler:
-            cls._global_normal_handler.setFormatter(
-                CustomLogFormatter(new_fmt, datefmt=DEFAULT_DATE_FORMAT)
-            )
-        if cls._global_color_handler:
-            cls._global_color_handler.setFormatter(
+        with cls._lock:
+            normal_h = cls._global_normal_handler
+            color_h = cls._global_color_handler
+
+        if normal_h:
+            normal_h.setFormatter(CustomLogFormatter(new_fmt, datefmt=DEFAULT_DATE_FORMAT))
+        if color_h:
+            color_h.setFormatter(
                 CustomColoredFormatter(
                     "%(log_color)s" + new_fmt + "%(reset)s",
                     datefmt=DEFAULT_DATE_FORMAT,
@@ -1168,7 +1199,9 @@ class LoggerManager:
                 )
             )
 
-        for manager in list(LogManagerRegistry._instances):
+        with LogManagerRegistry._lock:
+            managers = list(LogManagerRegistry._instances)
+        for manager in managers:
             manager.set_individual_format(new_fmt)
 
         WindowLogHandlerBase.refresh_all_formats()
@@ -1234,6 +1267,7 @@ class SubLoggerManager(LoggerManager):
 # 5. 전역 로거 헬퍼 및 빌트인 등록
 # ==============================================================================
 _shared_logger: SubLoggerManager | None = None
+_shared_logger_lock = threading.RLock()
 
 
 def setup_global_log(
@@ -1242,14 +1276,15 @@ def setup_global_log(
     default_tag: Any = LogTag.DEFAULT,
 ) -> None:
     global _shared_logger
-    if _shared_logger is None:
-        actual_log_file = log_file or os.path.join(PathMgr.LOG_DIR, DEFAULT_LOG_FILE)
-        os.makedirs(PathMgr.LOG_DIR, exist_ok=True)
-        _shared_logger = SubLoggerManager(
-            log_file=actual_log_file,
-            module_name=module_name,
-            default_tag=default_tag,
-        )
+    with _shared_logger_lock:
+        if _shared_logger is None:
+            actual_log_file = log_file or os.path.join(PathMgr.LOG_DIR, DEFAULT_LOG_FILE)
+            os.makedirs(PathMgr.LOG_DIR, exist_ok=True)
+            _shared_logger = SubLoggerManager(
+                log_file=actual_log_file,
+                module_name=module_name,
+                default_tag=default_tag,
+            )
 
     import builtins
 
@@ -1261,9 +1296,10 @@ def setup_global_log(
 
 def reset_global_log() -> None:
     global _shared_logger
-    if _shared_logger is not None:
-        _shared_logger.stop()
-        _shared_logger = None
+    with _shared_logger_lock:
+        if _shared_logger is not None:
+            _shared_logger.stop()
+            _shared_logger = None
 
 
 def reopen_global_log(new_log_file: str | None = None) -> None:
@@ -1272,17 +1308,26 @@ def reopen_global_log(new_log_file: str | None = None) -> None:
     LogManagerRegistry.reopen_all_logs()
     setup_global_log(log_file=new_log_file)
 
+    with _shared_logger_lock:
+        shared = _shared_logger
+
     active_loggers: list[logging.Logger] = [logging.getLogger()]
-    if _shared_logger is not None and getattr(_shared_logger, "logger", None) is not None:
-        active_loggers.append(_shared_logger.logger)
+    if shared is not None and getattr(shared, "logger", None) is not None:
+        active_loggers.append(shared.logger)
     WindowLogHandlerBase.reattach_all_to_loggers(active_loggers)
     WindowLogHandlerBase.refresh_all_formats()
 
 
 def logd(message: str, mod: Any = None, level: str = "debug") -> None:
     global _shared_logger
-    if _shared_logger is None:
-        setup_global_log()
+    with _shared_logger_lock:
+        if _shared_logger is None:
+            setup_global_log()
+        shared = _shared_logger
+
+    if shared is None:
+        return
+
     from Common.log_config import log_config_instance
 
     if not log_config_instance.is_level_enabled(level):
@@ -1290,7 +1335,7 @@ def logd(message: str, mod: Any = None, level: str = "debug") -> None:
 
     current_mods = mod
     if not current_mods:
-        current_mods = FileTagManager.get_current_file_mods(_shared_logger.default_mod)
+        current_mods = FileTagManager.get_current_file_mods(shared.default_mod)
 
     if isinstance(current_mods, str):
         current_mods = [current_mods]
@@ -1303,25 +1348,30 @@ def logd(message: str, mod: Any = None, level: str = "debug") -> None:
     extra_dict = {"tag": mod_str}
 
     if lev == "info":
-        _shared_logger.logger.info(message, extra=extra_dict, stacklevel=2)
+        shared.logger.info(message, extra=extra_dict, stacklevel=2)
     elif lev == "warning":
-        _shared_logger.logger.warning(message, extra=extra_dict, stacklevel=2)
+        shared.logger.warning(message, extra=extra_dict, stacklevel=2)
     elif lev == "error":
-        _shared_logger.logger.error(message, extra=extra_dict, stacklevel=2)
+        shared.logger.error(message, extra=extra_dict, stacklevel=2)
     elif lev == "critical":
-        _shared_logger.logger.critical(message, extra=extra_dict, stacklevel=2)
+        shared.logger.critical(message, extra=extra_dict, stacklevel=2)
     else:
-        _shared_logger.logger.debug(message, extra=extra_dict, stacklevel=2)
+        shared.logger.debug(message, extra=extra_dict, stacklevel=2)
 
 
 def loge(message: str, tag: Any = None, level: str = "error", sound: bool = True) -> None:
     global _shared_logger
-    if _shared_logger is None:
-        setup_global_log()
+    with _shared_logger_lock:
+        if _shared_logger is None:
+            setup_global_log()
+        shared = _shared_logger
+
+    if shared is None:
+        return
 
     current_tags = tag
     if not current_tags:
-        current_tags = FileTagManager.get_current_file_mods(_shared_logger.default_mod)
+        current_tags = FileTagManager.get_current_file_mods(shared.default_mod)
 
     if isinstance(current_tags, str):
         current_tags = [current_tags]
@@ -1331,15 +1381,15 @@ def loge(message: str, tag: Any = None, level: str = "error", sound: bool = True
     extra_dict = {"tag": tag_str}
 
     if lev == "info":
-        _shared_logger.logger.info(message, extra=extra_dict, stacklevel=2)
+        shared.logger.info(message, extra=extra_dict, stacklevel=2)
     elif lev == "warning":
-        _shared_logger.logger.warning(message, extra=extra_dict, stacklevel=2)
+        shared.logger.warning(message, extra=extra_dict, stacklevel=2)
     elif lev == "error":
-        _shared_logger.logger.error(message, extra=extra_dict, stacklevel=2)
+        shared.logger.error(message, extra=extra_dict, stacklevel=2)
     elif lev == "critical":
-        _shared_logger.logger.critical(message, extra=extra_dict, stacklevel=2)
+        shared.logger.critical(message, extra=extra_dict, stacklevel=2)
     else:
-        _shared_logger.logger.debug(message, extra=extra_dict, stacklevel=2)
+        shared.logger.debug(message, extra=extra_dict, stacklevel=2)
 
     if sound and level in ("error", "critical"):
         try:
@@ -1348,3 +1398,13 @@ def loge(message: str, tag: Any = None, level: str = "error", sound: bool = True
             play_error_alert_sound()
         except Exception:
             pass
+
+
+def flush_signal_logs() -> None:
+    try:
+        with _shared_logger_lock:
+            shared = _shared_logger
+        if shared is not None:
+            shared.flush()
+    except Exception:
+        pass

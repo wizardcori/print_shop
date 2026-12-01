@@ -34,6 +34,7 @@ from Common.log import (
     loge,
     set_file_tag,
     setup_global_log,
+    flush_signal_logs,
 )  # noqa: F401
 
 setup_global_log()
@@ -67,6 +68,7 @@ if PROJECT_ROOT and str(PROJECT_ROOT) not in sys.path:
 from Common.app_control import QtAppControlReceiver
 from login_dialog import check_login
 from print_shop_app import PrintShopApp, initialize_all_configurations
+from TimedSignal.signal_config import signal_generater_init, signal_generator
 
 _h_mutex = None
 
@@ -92,17 +94,31 @@ def flush_dirty_configs() -> None:
         pass
 
 
-def cleanup_before_exit() -> None:
-    flush_dirty_configs()
-    release_single_instance_mutex()
+def close_all_logs_safely() -> None:
     try:
+        flush_signal_logs()
         LogManagerRegistry.close_all_logs()
     except Exception:
         pass
 
 
+def emit_exit_signals_safely() -> None:
+    try:
+        if hasattr(signal_generator, "_on_app_exit"):
+            signal_generator._on_app_exit()
+    except Exception:
+        pass
+
+
+def cleanup_before_exit() -> None:
+    emit_exit_signals_safely()
+    flush_dirty_configs()
+    release_single_instance_mutex()
+    close_all_logs_safely()
+
+
 atexit.register(flush_dirty_configs)
-atexit.register(LogManagerRegistry.close_all_logs)
+atexit.register(close_all_logs_safely)
 
 
 def signal_handler(sig, frame):  # noqa: ARG001
@@ -121,18 +137,26 @@ def check_single_instance(mutex_name="PrintShopApp_SingleInstance_Mutex"):
     return kernel32.GetLastError() != 183
 
 
+def _handle_sigint(*_: object) -> None:
+    app = QApplication.instance()
+    if app is not None:
+        app.quit()
+
+
 def run_app(app_name: str | None = None, argv: list[str] | None = None) -> int:
     resolved_name = (app_name or APP_NAME or "PrintShopApp").strip()
 
     if not check_single_instance():
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         logd(f"[{now_str}] {resolved_name} is already running.")
-        LogManagerRegistry.close_all_logs()
+        close_all_logs_safely()
         return 0
 
     app = QApplication.instance() or QApplication(argv if argv is not None else sys.argv)
+    # on_exit 시그널 및 로그 기록이 끝난 뒤 설정/로그를 정리하도록 연결
+    app.aboutToQuit.connect(emit_exit_signals_safely)
     app.aboutToQuit.connect(flush_dirty_configs)
-    app.aboutToQuit.connect(LogManagerRegistry.close_all_logs)
+    signal.signal(signal.SIGINT, _handle_sigint)
 
     # PySide6 메인 이벤트 루프(app.quit)를 경유하는 제어 신호 수신기 연결
     ctrl = QtAppControlReceiver(
@@ -144,6 +168,8 @@ def run_app(app_name: str | None = None, argv: list[str] | None = None) -> int:
 
     initialize_all_configurations()
     check_login()
+
+    signal_generater_init()
 
     window = PrintShopApp()
     window.show()
@@ -158,9 +184,11 @@ def run_app(app_name: str | None = None, argv: list[str] | None = None) -> int:
             exit_code=exec_code,
         )
     finally:
+        emit_exit_signals_safely()
         flush_dirty_configs()
         ctrl.stop()
         release_single_instance_mutex()
+        close_all_logs_safely()
 
 
 def main(app_name: str | None = None, argv: list[str] | None = None) -> int:

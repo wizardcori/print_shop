@@ -13,6 +13,7 @@ from Common.settings_registry import iter_settings_tabs
 from setting.general_settings import GeneralConfig  # noqa: F401
 from setting.env_settings import EnvConfig  # 개발 모드 확인용 설정 임포트
 from Social.Sheet.sheet_account_tab import SheetAccountTab
+from TimedSignal.signal_tab import SignalTab
 
 tab_title_style = """
     QTabBar::tab {

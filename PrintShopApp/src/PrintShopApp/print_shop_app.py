@@ -279,7 +279,7 @@ class PrintShopApp(QMainWindow):
         except Exception as e:
             loge(f"[LinkShare] 승인 다이얼로그 종료 중 오류 발생: {e}")
 
-        LogManagerRegistry.close_all_logs()
+        #        LogManagerRegistry.close_all_logs()
         event.accept()
 
 
