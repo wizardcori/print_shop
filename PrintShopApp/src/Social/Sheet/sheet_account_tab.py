@@ -30,11 +30,11 @@ from Social.Sheet.account_config import (
     SheetAccountConfig,
 )
 from Social.Sheet.account_file import FILE_PICKER_KEYS, ServiceAccountFile
-from Social.Sheet.sheet_service import SheetService
 from Social.Sheet.sheet_registry import SheetRegistry
+from Social.Sheet.sheet_service import SheetService
 from Social.Sheet.sheet_structure import SheetStructureUpdater
-from Social.Sheet.sheet_file_print_usage import PRINT_USAGE_ALIAS
-from Social.Sheet.sheet_file_print_shop_config import PRINT_SHOP_CONFIG_ALIAS
+from Social.Sheet.sheet_file_print_shop_config import print_shop_config
+from Social.Sheet.sheet_file_print_usage import print_usage
 
 
 class SheetAccountTab(AutoGeometryWidget):
@@ -131,13 +131,13 @@ class SheetAccountTab(AutoGeometryWidget):
         test_row.addWidget(QLabel("Sheet Sample Test"))
         self.test_sheet1_btn = QPushButton("Test Sheet 1 (print_usage)")
         self.test_sheet1_btn.clicked.connect(
-            lambda: self._on_test_sheet_sample(PRINT_USAGE_ALIAS, "Sheet 1 (Household)")
+            lambda: self._on_test_sheet_sample(print_usage.alias, "Sheet 1 (Household)")
         )
         test_row.addWidget(self.test_sheet1_btn)
 
         self.test_sheet2_btn = QPushButton("Test Sheet 2 (Work Log)")
         self.test_sheet2_btn.clicked.connect(
-            lambda: self._on_test_sheet_sample(PRINT_SHOP_CONFIG_ALIAS, "Sheet 2 (Work Log)")
+            lambda: self._on_test_sheet_sample(print_shop_config.alias, "Sheet 2 (Work Log)")
         )
         test_row.addWidget(self.test_sheet2_btn)
         layout.addLayout(test_row)
@@ -217,16 +217,11 @@ class SheetAccountTab(AutoGeometryWidget):
         now_date = datetime.now().strftime("%Y-%m-%d")
         now_time = datetime.now().strftime("%H:%M:%S")
 
-        if sheet_alias == "household":
-            return [
-                [f"{now_date} {now_time}", "샘플 점심식사", "식비", 11000, "테스트 샘플"],
-                [f"{now_date} {now_time}", "샘플 대중교통", "교통비", 1500, "테스트 샘플"],
-            ]
+        if sheet_alias == print_usage.alias:
+            return print_usage.get_sample_data()
 
-        if sheet_alias == "work_log":
-            return [
-                [now_date, "샘플 프로젝트", "시트 연동 테스트", "1h", "진행중", "테스터"],
-            ]
+        if sheet_alias == print_shop_config.alias:
+            return print_shop_config.get_sample_data()
 
         return [
             [
